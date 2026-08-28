@@ -9,49 +9,63 @@ import os
 import base64
 import traceback
 import logging
+import sys
+import subprocess
+import numpy as np
+import soundfile as sf
 from typing import Dict, Any
-import io
+from io import BytesIO
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Importações de TTS
 try:
-    from kokoro import KokoroTTS
-    logger.info("✓ Kokoro importado com sucesso")
+    from kokoro import KPipeline
+    logger.info("✓ KPipeline importado com sucesso")
 except ImportError as e:
-    logger.error(f"✗ Erro ao importar Kokoro: {e}")
-    KokoroTTS = None
-
-try:
-    import soundfile as sf
-    import numpy as np
-    logger.info("✓ soundfile e numpy importados com sucesso")
-except ImportError as e:
-    logger.error(f"✗ Erro ao importar soundfile/numpy: {e}")
-
+    logger.error(f"✗ Erro ao importar KPipeline: {e}")
+    sys.exit(1)
 
 # Constantes
 MODEL_DIR = os.getenv("KOKORO_MODEL_DIR", "/app/models/kokoro")
 SUPPORTED_VOICES = ["pf_dora", "pm_alex", "pm_santa"]
 DEFAULT_VOICE = "pm_alex"
 SAMPLE_RATE = 24000  # Kokoro padrão
+TEMP_WAV = "/tmp/output.wav"
+TEMP_MP3 = "/tmp/output.mp3"
+
+
+def validate_mp3_header(mp3_bytes: bytes) -> bool:
+    """Valida se os bytes começam com header MP3 válido"""
+    if len(mp3_bytes) < 2:
+        return False
+    
+    # ID3v2 header
+    if mp3_bytes.startswith(b'ID3'):
+        return True
+    
+    # MPEG sync word: FF FB, FF FA, FF F3, FF F2
+    if mp3_bytes[0:1] == b'\xff' and mp3_bytes[1:2] in [b'\xfb', b'\xfa', b'\xf3', b'\xf2']:
+        return True
+    
+    return False
 
 
 class KokoroHandler:
     def __init__(self):
-        self.model = None
-        self.tts = None
+        self.pipeline = None
         self.initialize_model()
 
     def initialize_model(self):
         """Inicializa o modelo Kokoro na memória (warm-up)"""
         try:
-            if KokoroTTS is None:
-                raise ImportError("Kokoro não disponível")
-
             logger.info(f"Carregando modelo Kokoro de {MODEL_DIR}...")
-            self.tts = KokoroTTS(model_dir=MODEL_DIR)
+            self.pipeline = KPipeline(
+                repo_id="hexgrad/Kokoro-82M",
+                lang_code="p",
+                device="cuda" if self._has_cuda() else "cpu"
+            )
             logger.info("✓ Modelo Kokoro carregado com sucesso")
             return True
         except Exception as e:
@@ -59,7 +73,16 @@ class KokoroHandler:
             logger.error(traceback.format_exc())
             return False
 
-    def validate_input(self, input_data: Dict[str, Any]) -> tuple[bool, str]:
+    @staticmethod
+    def _has_cuda() -> bool:
+        """Verifica se CUDA está disponível"""
+        try:
+            import torch
+            return torch.cuda.is_available()
+        except:
+            return False
+
+    def validate_input(self, input_data: Dict[str, Any]) -> tuple:
         """Valida entrada de acordo com contrato"""
         try:
             # Verificar campos obrigatórios
@@ -83,21 +106,32 @@ class KokoroHandler:
             logger.error(f"Erro na validação: {e}")
             return False, "Erro ao validar entrada"
 
-    def synthesize(self, text: str, voice: str) -> tuple[str, float]:
-        """Sintetiza áudio com Kokoro
+    def synthesize(self, text: str, voice: str) -> tuple:
+        """Sintetiza áudio com Kokoro e retorna MP3 base64
         
         Retorna:
             (audio_base64: str, duration_seconds: float)
+        
+        Levanta exceção se falhar em qualquer etapa.
         """
         try:
-            if self.tts is None:
+            if self.pipeline is None:
                 raise RuntimeError("Modelo Kokoro não inicializado")
 
             logger.info(f"Sintetizando com voz '{voice}': {text[:50]}...")
 
-            # Gerar áudio (retorna numpy array em 24kHz)
-            audio = self.tts.synthesize(text, voice=voice)
-
+            # Gerar áudio usando KPipeline
+            audio_chunks = []
+            for _, _, audio_chunk in self.pipeline(text, voice=voice, speed=1.0):
+                if audio_chunk is not None:
+                    audio_chunks.append(audio_chunk)
+            
+            if not audio_chunks:
+                raise RuntimeError("KPipeline não gerou nenhum chunk de áudio")
+            
+            # Concatenar chunks com numpy
+            audio = np.concatenate(audio_chunks)
+            
             if audio is None or len(audio) == 0:
                 raise RuntimeError("Síntese retornou áudio vazio")
 
@@ -108,46 +142,55 @@ class KokoroHandler:
             # Calcular duração em segundos
             duration_seconds = len(audio) / SAMPLE_RATE
 
-            # Converter para MP3 base64
-            try:
-                from pydub import AudioSegment
-                import subprocess
-                
-                # Salvar como WAV temporário em memória
-                wav_buffer = io.BytesIO()
-                sf.write(wav_buffer, audio, SAMPLE_RATE, format='WAV')
-                wav_buffer.seek(0)
+            # Salvar como WAV temporário
+            logger.info("Convertendo para MP3...")
+            sf.write(TEMP_WAV, audio, SAMPLE_RATE)
 
-                # Converter WAV para MP3 usando pydub
-                try:
-                    audio_segment = AudioSegment.from_wav(wav_buffer)
-                    mp3_buffer = io.BytesIO()
-                    audio_segment.export(mp3_buffer, format="mp3", bitrate="128k")
-                    mp3_buffer.seek(0)
-                    mp3_bytes = mp3_buffer.read()
-                except Exception as pydub_err:
-                    logger.warning(f"pydub falhou: {pydub_err}, usando WAV como fallback")
-                    wav_buffer.seek(0)
-                    mp3_bytes = wav_buffer.read()
+            # Converter WAV para MP3 com ffmpeg (OBRIGATÓRIO)
+            result = subprocess.run(
+                [
+                    'ffmpeg',
+                    '-i', TEMP_WAV,
+                    '-acodec', 'libmp3lame',
+                    '-ab', '128k',
+                    '-y',
+                    TEMP_MP3
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
 
-            except ImportError:
-                # Fallback: retornar como WAV base64 se pydub não disponível
-                logger.warning("pydub não disponível, usando WAV")
-                wav_buffer = io.BytesIO()
-                sf.write(wav_buffer, audio, SAMPLE_RATE, format='WAV')
-                wav_buffer.seek(0)
-                mp3_bytes = wav_buffer.read()
+            if result.returncode != 0:
+                logger.error(f"ffmpeg falhou: {result.stderr}")
+                raise RuntimeError("Falha ao converter para MP3")
+
+            # Ler MP3 e validar header
+            with open(TEMP_MP3, 'rb') as f:
+                mp3_bytes = f.read()
+
+            if not validate_mp3_header(mp3_bytes):
+                logger.error(f"Header MP3 inválido. Magic bytes: {mp3_bytes[:4].hex()}")
+                raise RuntimeError("Arquivo MP3 gerado tem header inválido")
 
             # Converter para base64
             audio_base64 = base64.b64encode(mp3_bytes).decode('utf-8')
 
-            logger.info(f"✓ Síntese completa. Duração: {duration_seconds:.2f}s, Base64 size: {len(audio_base64)} chars")
+            logger.info(f"✓ Síntese completa. Duração: {duration_seconds:.2f}s")
             return audio_base64, duration_seconds
 
         except Exception as e:
             logger.error(f"Erro na síntese: {e}")
             logger.error(traceback.format_exc())
             raise
+        finally:
+            # Cleanup
+            for temp_file in [TEMP_WAV, TEMP_MP3]:
+                if os.path.exists(temp_file):
+                    try:
+                        os.remove(temp_file)
+                    except:
+                        pass
 
     def handle(self, job: Dict[str, Any]) -> Dict[str, Any]:
         """Handler principal do RunPod"""
@@ -159,7 +202,7 @@ class KokoroHandler:
             if not is_valid:
                 return {
                     "error": {
-                        "codigo": "ERRO_VALIDACAO",
+                        "codigo": "ERR_VALIDACAO",
                         "mensagem": validation_msg
                     }
                 }
@@ -174,9 +217,7 @@ class KokoroHandler:
             # Resposta bem-sucedida
             return {
                 "audio": audio_base64,
-                "duracao_segundos": round(duration, 2),
-                "voz": voice,
-                "caracteres": len(text)
+                "duracao_segundos": round(duration, 2)
             }
 
         except Exception as e:
@@ -184,7 +225,7 @@ class KokoroHandler:
             logger.error(traceback.format_exc())
             return {
                 "error": {
-                    "codigo": "ERRO_PROCESSAMENTO",
+                    "codigo": "ERR_PROCESSAMENTO",
                     "mensagem": f"Erro ao processar requisição: {str(e)}"
                 }
             }
@@ -207,6 +248,8 @@ if __name__ == "__main__":
         runpod.serverless.start({"handler": handler})
     except ImportError:
         logger.error("runpod não disponível")
+        sys.exit(1)
     except Exception as e:
         logger.error(f"Erro ao iniciar: {e}")
         logger.error(traceback.format_exc())
+        sys.exit(1)
