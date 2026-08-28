@@ -99,12 +99,12 @@ class KokoroHandler:
             # Voz (com padrão)
             voice = input_data.get("voice", DEFAULT_VOICE)
             if voice not in SUPPORTED_VOICES:
-                return False, f"Voz '{voice}' inválida. Vozes suportadas: {', '.join(SUPPORTED_VOICES)}"
+                return False, "voice_invalid"
 
             return True, "OK"
         except Exception as e:
             logger.error(f"Erro na validação: {e}")
-            return False, "Erro ao validar entrada"
+            return False, "generic_error"
 
     def synthesize(self, text: str, voice: str) -> tuple:
         """Sintetiza áudio com Kokoro e retorna MP3 base64
@@ -117,7 +117,7 @@ class KokoroHandler:
         try:
             # Validação adicional de voz (segurança)
             if voice not in SUPPORTED_VOICES:
-                raise ValueError(f"Voz '{voice}' inválida. Vozes suportadas: {', '.join(SUPPORTED_VOICES)}")
+                raise ValueError("voice_invalid")
 
             if self.pipeline is None:
                 raise RuntimeError("Modelo Kokoro não inicializado")
@@ -204,12 +204,24 @@ class KokoroHandler:
             # Validar entrada
             is_valid, validation_msg = self.validate_input(input_data)
             if not is_valid:
-                return {
-                    "error": {
-                        "codigo": "ERR_VALIDACAO",
-                        "mensagem": validation_msg
+                if validation_msg == "voice_invalid":
+                    return {
+                        "output": {
+                            "error": {
+                                "codigo": "ERR_VOZ_INVALIDA",
+                                "mensagem": "Voz inválida. Use pf_dora, pm_alex ou pm_santa."
+                            }
+                        }
                     }
-                }
+                else:
+                    return {
+                        "output": {
+                            "error": {
+                                "codigo": "ERR_PROCESSAMENTO",
+                                "mensagem": "Não foi possível gerar a voz agora. Tente novamente em instantes."
+                            }
+                        }
+                    }
 
             # Extrair parâmetros
             text = input_data.get("text", "").strip()
@@ -222,25 +234,31 @@ class KokoroHandler:
                 # Erro de voz inválida
                 logger.error(f"Erro de validação de voz: {ve}")
                 return {
-                    "error": {
-                        "codigo": "ERR_VALIDACAO",
-                        "mensagem": str(ve)
+                    "output": {
+                        "error": {
+                            "codigo": "ERR_VOZ_INVALIDA",
+                            "mensagem": "Voz inválida. Use pf_dora, pm_alex ou pm_santa."
+                        }
                     }
                 }
 
             # Resposta bem-sucedida
             return {
-                "audio": audio_base64,
-                "duracao_segundos": round(duration, 2)
+                "output": {
+                    "audio": audio_base64,
+                    "duracao_segundos": round(duration, 2)
+                }
             }
 
         except Exception as e:
             logger.error(f"Erro no handler: {e}")
             logger.error(traceback.format_exc())
             return {
-                "error": {
-                    "codigo": "ERR_PROCESSAMENTO",
-                    "mensagem": f"Erro ao processar requisição: {str(e)}"
+                "output": {
+                    "error": {
+                        "codigo": "ERR_PROCESSAMENTO",
+                        "mensagem": "Não foi possível gerar a voz agora. Tente novamente em instantes."
+                    }
                 }
             }
 
