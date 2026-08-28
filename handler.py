@@ -99,7 +99,7 @@ class KokoroHandler:
             # Voz (com padrão)
             voice = input_data.get("voice", DEFAULT_VOICE)
             if voice not in SUPPORTED_VOICES:
-                return False, f"Voz '{voice}' não suportada. Use: {', '.join(SUPPORTED_VOICES)}"
+                return False, f"Voz '{voice}' inválida. Vozes suportadas: {', '.join(SUPPORTED_VOICES)}"
 
             return True, "OK"
         except Exception as e:
@@ -115,6 +115,10 @@ class KokoroHandler:
         Levanta exceção se falhar em qualquer etapa.
         """
         try:
+            # Validação adicional de voz (segurança)
+            if voice not in SUPPORTED_VOICES:
+                raise ValueError(f"Voz '{voice}' inválida. Vozes suportadas: {', '.join(SUPPORTED_VOICES)}")
+
             if self.pipeline is None:
                 raise RuntimeError("Modelo Kokoro não inicializado")
 
@@ -212,7 +216,17 @@ class KokoroHandler:
             voice = input_data.get("voice", DEFAULT_VOICE)
 
             # Sintetizar
-            audio_base64, duration = self.synthesize(text, voice)
+            try:
+                audio_base64, duration = self.synthesize(text, voice)
+            except ValueError as ve:
+                # Erro de voz inválida
+                logger.error(f"Erro de validação de voz: {ve}")
+                return {
+                    "error": {
+                        "codigo": "ERR_VALIDACAO",
+                        "mensagem": str(ve)
+                    }
+                }
 
             # Resposta bem-sucedida
             return {
