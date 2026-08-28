@@ -44,8 +44,15 @@ def run(job):
     # Input validation
     validated_input = validate(job_input, INPUT_SCHEMA)
 
+    # If validation failed, handle errors. For voice-related validation errors
+    # return them under output.error so the caller/platform recognizes the
+    # invalid voice case in the expected field. Other validation errors keep
+    # returning under the top-level "error" key.
     if 'errors' in validated_input:
-        return {"error": validated_input['errors']}
+        errors = validated_input['errors']
+        if isinstance(errors, dict) and 'voice' in errors:
+            return {"output": {"error": errors}}
+        return {"error": errors}
     validated_input = validated_input['validated_input']
 
     # Download input objects
