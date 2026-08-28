@@ -244,10 +244,8 @@ class KokoroHandler:
 
             # Resposta bem-sucedida
             return {
-                "output": {
-                    "audio": audio_base64,
-                    "duracao_segundos": round(duration, 2)
-                }
+                "audio": audio_base64,
+                "duracao_segundos": round(duration, 2)
             }
 
         except Exception as e:
